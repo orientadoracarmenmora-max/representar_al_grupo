@@ -16,7 +16,8 @@
 .reader #voice-note{flex-basis:100%;font-size:13px;margin:0;max-width:600px}
 .reader-status{position:absolute!important;width:1px!important;height:1px!important;margin:-1px!important;padding:0!important;overflow:hidden!important;clip-path:inset(50%);white-space:nowrap}
 @media(max-width:600px){.reader{gap:8px 22px;padding:12px 16px}.reader details{flex-basis:100%}.reader .settings{gap:12px 20px}}
-.slide{position:relative;padding-bottom:76px}.rights{position:absolute;bottom:18px;left:24px;right:24px;text-align:center;font-size:12px;line-height:1.5;font-weight:400;color:#766d78;letter-spacing:.015em}.original-cover{padding-bottom:44px;background:#f8f6ef}.original-cover .rights{bottom:12px}.ending .rights{color:#5d6545}@media(max-width:600px){.rights{font-size:11px;left:16px;right:16px}.slide{padding-bottom:76px}.original-cover{padding-bottom:50px}}</style><script>
+.slide{position:relative;padding-bottom:76px}.rights{position:absolute;bottom:18px;left:24px;right:24px;text-align:center;font-size:12px;line-height:1.5;font-weight:400;color:#766d78;letter-spacing:.015em}.original-cover{padding-bottom:44px;background:#f8f6ef}.original-cover .rights{bottom:12px}.ending .rights{color:#5d6545}@media(max-width:600px){.rights{font-size:11px;left:16px;right:16px}.slide{padding-bottom:76px}.original-cover{padding-bottom:50px}}</style><script src="phonon-lector.js?v=20261127"></script>
+<script>
 const FUENTE_PIPER = "\nlet model, config, phonemizer;\nconst phonemizerBase = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/';\nconst runtimeBase = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/';\nconst voiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/';\nconst models = {\n  piper: 'sharvard/medium/es_ES-sharvard-medium.onnx'\n};\nlet phrases = [];\n\nasync function fetchModel(url) {\n  let cache;\n  try {\n    cache = await self.caches.open('piper-sharvard-v1');\n    const saved = await cache.match(url);\n    if (saved) return { response: saved, save: async () => {} };\n  } catch (error) {\n    console.warn('Piper: almacenamiento no disponible', error);\n  }\n  const response = await fetch(url);\n  if (!response.ok) throw new Error('Descarga de Piper: ' + response.status);\n  const copy = cache ? response.clone() : null;\n  return {\n    response,\n    async save() {\n      if (!copy) return;\n      try {\n        await cache.put(url, copy);\n      } catch (error) {\n        console.warn('Piper: no se pudo guardar la voz', error);\n      }\n    }\n  };\n}\n\nasync function readVoiceModel(response) {\n  const total = Number(response.headers.get('content-length'));\n  if (!total || !response.body) return response.arrayBuffer();\n  const reader = response.body.getReader();\n  const chunks = [];\n  let loaded = 0;\n  let lastPercent = -1;\n  while (true) {\n    const { done, value } = await reader.read();\n    if (done) break;\n    chunks.push(value);\n    loaded += value.byteLength;\n    const percent = Math.min(99, Math.floor(loaded * 100 / total));\n    if (percent !== lastPercent) {\n      lastPercent = percent;\n      self.postMessage({ percent });\n    }\n  }\n  return new Blob(chunks).arrayBuffer();\n}\n\nlet pending = Promise.resolve();\nself.onmessage = ({ data }) => {\n  pending = pending.then(() => synthesize(data));\n};\n\nasync function synthesize({ text, speed, id, modelKey }) {\n  try {\n    if (!model) {\n      const modelUrl = voiceBase + models[modelKey];\n      importScripts(runtimeBase + 'ort.wasm.min.js',\n        'https://cdn.jsdelivr.net/gh/piper-tts/piper-tts.github.io@main/vendor/phonemize/piper_phonemize.js');\n      ort.env.wasm.wasmPaths = runtimeBase;\n      ort.env.wasm.numThreads = 1;\n      const [voiceFile, settings] = await Promise.all([fetchModel(modelUrl), fetchModel(modelUrl + '.json')]);\n      const [modelBytes, voiceConfig] = await Promise.all([\n        readVoiceModel(voiceFile.response),\n        settings.response.json(),\n        voiceFile.save(),\n        settings.save()\n      ]);\n      self.postMessage({ percent: 100 });\n      config = voiceConfig;\n      model = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });\n      phonemizer = await createPiperPhonemize({\n        locateFile: file => phonemizerBase + file,\n        print: line => phrases.push(JSON.parse(line))\n      });\n    }\n    phrases = [];\n    phonemizer.callMain(['--espeak_data', '/espeak-ng-data', '--language', config.espeak.voice,\n      '--input', JSON.stringify([{ text }])]);\n    const ids = phrases.flatMap(phrase => phrase.phoneme_ids);\n    const eos = config.phoneme_id_map['$'][0];\n    const samples = [];\n    const gap = new Float32Array(Math.round(config.audio.sample_rate * 0.18));\n    for (let start = 0; start < ids.length;) {\n      const end = ids.indexOf(eos, start);\n      const sentence = ids.slice(start, end < 0 ? ids.length : end + 1);\n      start += sentence.length;\n      const inputs = {\n        input: new ort.Tensor('int64', BigInt64Array.from(sentence, BigInt), [1, sentence.length]),\n        input_lengths: new ort.Tensor('int64', [BigInt(sentence.length)], [1]),\n        scales: new ort.Tensor('float32', [config.inference.noise_scale, config.inference.length_scale / speed, config.inference.noise_w], [3]),\n      };\n      if (config.num_speakers > 1) inputs.sid = new ort.Tensor('int64', [1n], [1]);\n      const { output } = await model.run(inputs);\n      samples.push(new Float32Array(output.data), gap);\n    }\n    if (!samples.length) throw new Error('Piper no produjo audio.');\n    const pcm = new Float32Array(samples.reduce((length, chunk) => length + chunk.length, 0));\n    let offset = 0;\n    for (const chunk of samples) {\n      pcm.set(chunk, offset);\n      offset += chunk.length;\n    }\n    self.postMessage({ id, pcm, sampleRate: config.audio.sample_rate }, [pcm.buffer]);\n  } catch (error) {\n    self.postMessage({ id, error: String(error) });\n  }\n}\n";
 function crearLectorTutoria(selector, velocidad, estado, ocupado) {
   const synth = window.speechSynthesis;
@@ -24,8 +25,8 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
   const piper = Boolean(Audio && window.Worker && window.WebAssembly && window.isSecureContext && location.protocol !== 'file:');
   const ua = navigator.userAgent;
   const chrome = /\b(?:Chrome|CriOS)\//.test(ua) && !/\b(?:Edg|EdgA|EdgiOS|OPR|SamsungBrowser)\//.test(ua);
-  const safari = /\bVersion\//.test(ua) && /\bSafari\//.test(ua) && !/\b(?:Chrome|CriOS|Chromium|FxiOS|EdgiOS|OPiOS)\//.test(ua);
-  const opciones = chrome ? ['google', 'device', 'piper'] : safari ? ['piper', 'device'] : ['device', 'piper'];
+  const phonon = createPhononReader({report:()=>{}});
+  let speechJob;
   const clave = 'voz-tutoria:' + location.pathname;
   let elegida = '';
   try { elegida = localStorage.getItem(clave) || ''; } catch {}
@@ -43,20 +44,23 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
 
   function cargar() {
     const {google, device, otras} = voces();
-    const googleOption = new Option(google ? 'Google Español' : 'Google Español · No disponible', 'google');
+    const googleOption = new Option(googleChromeLabel, 'google');
     googleOption.disabled = !google;
     selector.replaceChildren(
-      new Option(chrome ? 'Automática · Google Español → Dispositivo → Piper' : safari ? 'Automática · Piper → Dispositivo' : 'Automática · Dispositivo → Piper', ''),
       googleOption,
-      new Option(device ? 'Dispositivo · ' + device.name : 'Voz del dispositivo', 'device'),
+      phononOptions(),
       new Option('Piper Sharvard · Español de España', 'piper'),
+      new Option(device ? 'Dispositivo · ' + device.name : 'Voz del dispositivo', 'device'),
       ...otras.map(item => new Option(item.name + ' · es-ES', item.voiceURI))
     );
-    if ([...selector.options].some(o => o.value === elegida && !o.disabled)) selector.value = elegida;
+    selector.value = [...selector.options].some(o => o.value === elegida && !o.disabled)
+      ? elegida : chrome && google ? 'google' : 'phonon:Noa';
   }
 
   function detener() {
     solicitud++;
+    speechJob?.abort();
+    speechJob = null;
     clearTimeout(temporizador);
     if (activado) synth?.cancel();
     activado = false;
@@ -80,8 +84,8 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
     const disponibles = {google, device, piper:piper ? 'piper' : null};
     const orden = seleccion
       ? [Object.hasOwn(disponibles, seleccion) ? disponibles[seleccion] : otras.find(voz => voz.voiceURI === seleccion)]
-      : opciones.map(clave => disponibles[clave]);
-    const candidatas = orden.filter(Boolean);
+      : [chrome && google, device, disponibles.piper];
+    const candidatas = seleccion.startsWith('phonon:') ? [device].filter(Boolean) : orden.filter(Boolean);
     let indice = 0;
 
     function finalizar(mensaje) {
@@ -101,10 +105,10 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
         leerPiper();
         return;
       }
-      estado('Leyendo con ' + voz.name + '…');
+      estado('');
       function siguiente() {
         if (turno !== solicitud) return;
-        if (indice === cola.length) { finalizar('Lectura terminada.'); return; }
+        if (indice === cola.length) { finalizar(''); return; }
         const parte = cola[indice];
         const frase = new SpeechSynthesisUtterance(parte.text);
         frase.voice = voz;
@@ -158,11 +162,11 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
               if (turno !== solicitud) return;
               source.disconnect();
               source = null;
-              finalizar('Lectura terminada.');
+              finalizar('');
             };
             source.start();
             clearTimeout(temporizador);
-            estado('Leyendo con Piper Sharvard…');
+            estado('');
           } catch { fallo(); }
         };
         temporizador = setTimeout(fallo, 240000);
@@ -174,6 +178,16 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
     }
 
     ocupado(true);
+    if (seleccion.startsWith('phonon:')) {
+      const job = new AbortController();
+      speechJob = job;
+      estado('');
+      const texto = cola.map(parte => parte.text.replace(/([\p{L}\p{N}])$/u, '$1.')).join(' ');
+      void phonon.play(texto, seleccion.slice(7), rate, job.signal)
+        .then(() => { if (turno === solicitud) finalizar(''); })
+        .catch(() => { if (turno === solicitud) probar(); });
+      return;
+    }
     probar();
   }
 
@@ -184,6 +198,9 @@ function crearLectorTutoria(selector, velocidad, estado, ocupado) {
   });
   synth?.addEventListener('voiceschanged', cargar);
   cargar();
+  setTimeout(() => {
+    if (selector.value.startsWith('phonon:')) void phonon.preload().catch(()=>{});
+  }, 500);
   return {hablar, detener};
 }
 
@@ -198,7 +215,7 @@ document.querySelectorAll('.votes,.pair').forEach(g=>g.addEventListener('click',
 document.querySelectorAll('.reveal').forEach(b=>{b.dataset.closed=b.textContent;b.onclick=()=>{stop();let a=$(b.getAttribute('aria-controls')),open=b.getAttribute('aria-expanded')==='true';a.hidden=open;b.setAttribute('aria-expanded',String(!open));b.textContent=open?b.dataset.closed:'Ocultar orientación'}});
 function speak(chunks){stop();lector.hablar(chunks);}
 function chunksFor(start=-1){return narration[index].filter(item=>typeof item==='string'&&item.trim())}
-$('listen').onclick=()=>speak(chunksFor(-1));$('stop').onclick=stop;$('test-voice').onclick=()=>speak(['Esta es la voz elegida para acompañar la tutoría. Escuchamos, pensamos y participamos.']);$('rate').onchange=stop;$('voice').onchange=stop;document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});window.addEventListener('pagehide',stop);show(0);
+$('listen').onclick=()=>speak(chunksFor(-1));$('stop').onclick=stop;$('test-voice').onclick=$('listen').onclick;$('rate').onchange=stop;$('voice').onchange=stop;document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});window.addEventListener('pagehide',stop);show(0);
 window.presentation={show,chunksFor,get index(){return index}};
 })();
 </script></body><!-- Embedded font licenses
